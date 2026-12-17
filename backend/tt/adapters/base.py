@@ -158,6 +158,10 @@ class BrokerAdapter(abc.ABC):
     async def place_order(self, req: OrderRequest) -> OrderUpdate:
         raise NotImplementedError
 
+    async def modify_order(self, req: OrderRequest) -> OrderUpdate:
+        """Replace the open order with the same client_order_id. A rejection leaves it unchanged."""
+        raise NotImplementedError
+
     async def cancel_order(self, client_order_id: str) -> OrderUpdate:
         raise NotImplementedError
 

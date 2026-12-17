@@ -368,7 +368,7 @@ dialog::backdrop { background: rgb(6 9 12 / .62); }
 .confirm p.form-error { color: var(--down); }
 .confirm label.check { display: flex; align-items: center; gap: 8px; color: var(--text); font-size: 13px; }
 .confirm label.check input { height: auto; accent-color: var(--down); }
-.confirm input.code { width: 100%; }
+.confirm label:not(.check) > input { width: 100%; color: var(--text); }
 .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 @media (max-width: 1320px) {

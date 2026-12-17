@@ -172,3 +172,131 @@ def test_watchlists_and_drawings_are_scoped(client, clock, trader):
     client.put(f"{API}/drawings/{IID}", headers=auth(token), json={"items": [{"name": "segment"}]})
     assert client.get(f"{API}/drawings/{IID}", headers=auth(token)).json()["items"] == [{"name": "segment"}]
     assert client.get(f"{API}/drawings/{IID}", headers=auth(other)).json()["items"] == []
+
+
+# --- modifying open orders ------------------------------------------------------
+def patch(client, token, order, **changes):
+    return client.patch(f"{API}/orders/{order['id']}", headers=auth(token), json=changes)
+
+
+def open_order(client, token, order_id):
+    orders = client.get(f"{API}/orders?status=open", headers=auth(token)).json()
+    return next((o for o in orders if o["id"] == order_id), None)
+
+
+def test_modify_limit_updates_price_qty_and_reservation(client, trader):
+    token = trader["token"]
+    order = send(client, token, type="limit", limit_price="40000").json()
+    r = patch(client, token, order, limit_price="45000", qty="0.02")
+    assert r.status_code == 200, r.text
+    assert (r.json()["id"], r.json()["limit_price"], r.json()["qty"]) == (order["id"], "45000", "0.02")
+    assert D(summary(client, token)["buying_power"]) == D("10000") - D("900") * D("1.004")
+
+
+def test_modified_order_survives_restart_and_fills_at_the_new_price(client, trader):
+    token = trader["token"]
+    order = send(client, token, type="limit", limit_price="40000").json()
+    patch(client, token, order, limit_price="45000")
+    engine = client.app.state.trading
+    engine.sims.clear()
+    client.portal.call(engine.start)
+    push(client, "44900", "44910")
+    [fill] = client.get(f"{API}/fills", headers=auth(token)).json()
+    assert fill["price"] == "45000"
+
+
+def test_limit_moved_through_the_market_fills_once(client, trader):
+    token = trader["token"]
+    order = send(client, token, type="limit", limit_price="40000").json()
+    assert patch(client, token, order, limit_price="50020").json()["status"] == "filled"
+    push(client, "50000", "50010")
+    assert len(client.get(f"{API}/fills", headers=auth(token)).json()) == 1
+    assert patch(client, token, order, limit_price="41000").json()["error"]["code"] == "ORDER_NOT_OPEN"
+
+
+@pytest.mark.parametrize(("changes", "code"), [
+    ({"qty": "0.06"}, "RISK_MAX_POSITION"),
+    ({"stop_price": "39000"}, "FIELD_NOT_ALLOWED"),
+    ({"qty": "0"}, "VALIDATION_ERROR"),
+    ({"side": "sell"}, "VALIDATION_ERROR"),
+    ({}, "NO_CHANGES"),
+])
+def test_refused_change_leaves_the_order_working(client, trader, changes, code):
+    token = trader["token"]
+    order = send(client, token, type="limit", limit_price="40000").json()
+    r = patch(client, token, order, **changes)
+    assert r.status_code == 422 and r.json()["error"]["code"] == code
+    assert open_order(client, token, order["id"]) == order
+    push(client, "39900", "39910")
+    [fill] = client.get(f"{API}/fills", headers=auth(token)).json()
+    assert (fill["qty"], fill["price"]) == ("0.01", "40000")
+
+
+def test_max_position_counts_the_modified_order_once(client, trader):
+    token = trader["token"]
+    order = send(client, token, qty="0.03", type="limit", limit_price="40000").json()
+    assert patch(client, token, order, qty="0.04").status_code == 200
+
+
+def test_daily_loss_blocks_changed_entries_but_not_exits(client, trader):
+    token = trader["token"]
+    send(client, token, qty="0.03")
+    entry = send(client, token, qty="0.001", type="limit", limit_price="40000").json()
+    stop = send(client, token, side="sell", qty="0.03", type="stop", stop_price="45000").json()
+    push(client, "48000", "48010")
+    assert patch(client, token, entry, limit_price="41000").json()["error"]["code"] == "RISK_DAILY_LOSS"
+    assert patch(client, token, stop, stop_price="47000").status_code == 200
+
+
+def test_stop_cannot_move_past_the_market_or_sell_more_than_held(client, trader):
+    token = trader["token"]
+    send(client, token)
+    stop = send(client, token, side="sell", type="stop", stop_price="45000").json()
+    assert patch(client, token, stop, stop_price="51000").json()["error"]["code"] == "STOP_ALREADY_TRIGGERED"
+    assert patch(client, token, stop, qty="0.02").json()["error"]["code"] == "INSUFFICIENT_POSITION"
+    assert open_order(client, token, stop["id"]) == stop
+
+
+def test_triggered_stop_limit_keeps_its_trigger(client, trader):
+    token = trader["token"]
+    send(client, token)
+    order = send(client, token, side="sell", type="stop_limit", stop_price="49000", limit_price="48950").json()
+    push(client, "48900", "48910")
+    assert open_order(client, token, order["id"])["triggered"] is True
+    assert patch(client, token, order, stop_price="48000").json()["error"]["code"] == "ORDER_TRIGGERED"
+    assert patch(client, token, order, limit_price="48800").json()["status"] == "filled"
+
+
+def test_trail_switches_unit_and_keeps_the_best_price(client, trader):
+    token = trader["token"]
+    send(client, token)
+    order = send(client, token, side="sell", type="trailing_stop", trail_pct="10").json()
+    push(client, "52000", "52010")
+    push(client, "51000", "51010")
+    changed = patch(client, token, order, trail_amount="2000").json()
+    assert (changed["trail_amount"], changed["trail_pct"], changed["trail_anchor"]) == ("2000", None, "52000")
+    # 500 below the 52,000 high is above the market: it would sell at once, so it is refused.
+    assert patch(client, token, order, trail_amount="500").json()["error"]["code"] == "STOP_ALREADY_TRIGGERED"
+    push(client, "49990", "50000")
+    assert open_order(client, token, order["id"]) is None
+
+
+def test_modify_is_not_held_up_by_the_order_rate_limit(client, trader):
+    token = trader["token"]
+    send(client, token)
+    stop = send(client, token, side="sell", type="stop", stop_price="45000").json()
+    for _ in range(8):
+        send(client, token, qty="0.0001")
+    assert send(client, token, qty="0.0001").json()["error"]["code"] == "RISK_ORDER_RATE"
+    assert patch(client, token, stop, stop_price="46000").status_code == 200
+
+
+def test_users_cannot_modify_each_others_orders(client, clock, trader):
+    other = login(client, clock, register_user(client, clock, trader["token"], "friend"))
+    order = send(client, trader["token"], type="limit", limit_price="40000").json()
+    assert patch(client, other, order, limit_price="41000").status_code == 404
+
+
+def test_invalid_quantity_is_a_clean_validation_error(client, trader):
+    r = send(client, trader["token"], qty="0")
+    assert r.status_code == 422 and r.json()["error"]["code"] == "VALIDATION_ERROR"

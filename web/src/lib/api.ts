@@ -127,6 +127,11 @@ export interface OrderDraft {
   tif?: "day" | "gtc" | "ioc";
 }
 
+/** New absolute values for an open order. Leave out what stays the same. */
+export type OrderChanges = Partial<
+  Record<"qty" | "limit_price" | "stop_price" | "take_profit" | "trail_amount" | "trail_pct", string>
+>;
+
 export interface Order {
   id: string;
   instrument_id: string;
@@ -271,6 +276,7 @@ export const api = {
   fills: () => request<FillRow[]>("/fills"),
   preview: (draft: OrderDraft) => send<Preview>("POST", "/orders/preview", draft),
   placeOrder: (draft: OrderDraft, key: string) => send<Order>("POST", "/orders", draft, { "Idempotency-Key": key }),
+  modifyOrder: (id: string, changes: OrderChanges) => send<Order>("PATCH", `/orders/${id}`, changes),
   cancelOrder: (id: string) => send<Order>("DELETE", `/orders/${id}`),
   closePosition: (id: string) => send<Order>("POST", `/positions/${encodeURI(id)}/close`),
   kill: (closePositions: boolean, code?: string) =>
