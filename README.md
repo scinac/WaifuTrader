@@ -19,12 +19,14 @@
 Working now, on paper accounts only:
 
 - Order manager with market, limit, stop, stop-limit, take-profit and trailing-stop orders
+- Changing the price or quantity of open orders, with the risk limits applied to the new version
+- The `trade` command line client
 - Risk limits (daily loss, position size, order rate), kill switch and duplicate protection
 - Web app with order ticket, positions, orders, fills, portfolio, risk settings and feed health
 - Watchlists, Ctrl+K search, B/S hotkeys, chart indicators, saved drawings and trade marks
 
-Not built yet: bracket/OCO orders, order modification, trading from the chart, market overview,
-screener, news and fundamentals, the `trade` CLI, and real-money trading.
+Not built yet: bracket/OCO orders, trading from the chart, market overview, screener, news and
+fundamentals, and real-money trading.
 
 ### Phase 1 (Foundation)
 
@@ -81,6 +83,22 @@ pnpm dev
 Open http://127.0.0.1:5173 and sign in. The market view has live BTC/EUR and ETH/EUR quotes,
 candlestick charts from 1m to 1W, and a feed health panel. Trading screens arrive with phase 2.
 
+## Command line client
+
+```bash
+pip install -e cli            # or: pipx install ./cli
+trade login --url http://127.0.0.1:8000
+trade quote BTC/EUR
+trade buy BTC/EUR 50eur --limit 61000     # shows a preview and asks; -y skips that
+trade orders
+trade modify 3f2a --limit 60500           # the start of the order id is enough
+trade cancel --all
+trade kill                                # halts trading at once; `trade resume` needs 2FA
+```
+
+`trade --help` lists everything. The API token is saved in `~/.config/trade-cli/login.json`, readable
+only by you; `trade logout` revokes it.
+
 ## Run on the Raspberry Pi
 
 ```bash
@@ -101,17 +119,18 @@ Invite friends: `POST /api/v1/admin/invites` → send them the token → they ca
 
 ```bash
 cd backend && pytest
+pip install -e ../cli && cd ../cli && pytest   # runs the CLI against the real backend app
 ```
 
-41 tests cover auth (2FA, replay, lockout, invites, isolation, encryption at rest), Kraken message
-parsing, candle building and aggregation, the paper simulator, the market data service
+They cover auth (2FA, replay, lockout, invites, isolation, encryption at rest), Kraken message
+parsing, candle building and aggregation, the paper simulator, trading and order changes, the market data service
 (backfill, reconnect, stale detection, idempotent storage) and the REST/WebSocket API.
 
 ## Next: phase 2 (Manual trading, paper)
 
 Order manager with risk checks and kill switch, all order types, the React web app (market
 overview, symbol detail with KLineChart, search, watchlists, portfolio), reference data provider
-and the `trade` CLI. See the FSD roadmap.
+and reconciliation. See the FSD roadmap.
 
 ## Working with OpenSpec
 

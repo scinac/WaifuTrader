@@ -5,7 +5,7 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -14,16 +14,11 @@ from tt.core.errors import ApiError
 from tt.core.security import Vault, verify_totp
 from tt.db.models import Drawing, Instrument, User, Watchlist, utcnow
 from tt.marketdata.serialize import d
-from tt.trading.engine import REASONS, OrderFields, TradingEngine, order_json
+from tt.trading.engine import PRICE_FIELDS, REASONS, OrderFields, TradingEngine, order_json
 
 router = APIRouter(tags=["trading"])
 
 Amount = Annotated[Decimal, Field(gt=0, max_digits=28, decimal_places=10, allow_inf_nan=False)]
-PRICE_FIELDS = {
-    "market": (), "limit": ("limit_price",), "stop": ("stop_price",),
-    "stop_limit": ("stop_price", "limit_price"), "take_profit": ("take_profit",),
-    "trailing_stop": ("trail_amount", "trail_pct"),
-}
 
 
 def engine(request: Request) -> TradingEngine:
@@ -88,6 +83,26 @@ async def place(body: OrderIn, request: Request,
 async def orders(request: Request, status: str | None = Query(None, max_length=20),
                  limit: int = Query(100, ge=1, le=500), user: User = Depends(current_user)):
     return [order_json(o) for o in await engine(request).orders(user.id, status, limit)]
+
+
+class OrderPatch(BaseModel):
+    """New absolute values, so sending the same change twice is harmless."""
+    model_config = ConfigDict(extra="forbid")
+
+    qty: Amount | None = None
+    limit_price: Amount | None = None
+    stop_price: Amount | None = None
+    take_profit: Amount | None = None
+    trail_amount: Amount | None = None
+    trail_pct: Amount | None = None
+
+
+@router.patch("/orders/{order_id}")
+async def modify(order_id: str, body: OrderPatch, request: Request, user: User = Depends(current_user)):
+    changes = body.model_dump(exclude_none=True)
+    if not changes:
+        raise ApiError(422, "NO_CHANGES", "Enter a new quantity or price")
+    return order_json(await engine(request).modify(user.id, order_id, changes))
 
 
 @router.delete("/orders/{order_id}")

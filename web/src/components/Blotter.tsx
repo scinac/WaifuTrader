@@ -3,6 +3,7 @@ import { useState } from "react";
 import { api, type Order } from "../lib/api";
 import { amount, dateTime, direction, money, price } from "../lib/format";
 import { useLive } from "../lib/live";
+import { EditOrder } from "./EditOrder";
 
 type Tab = "positions" | "open" | "history" | "fills";
 
@@ -33,6 +34,7 @@ function orderPrice(o: Order) {
 export function Blotter({ onSelect }: { onSelect?: (id: string) => void }) {
   const client = useQueryClient();
   const [tab, setTab] = useState<Tab>("positions");
+  const [editing, setEditing] = useState<Order | null>(null);
   const [error, setError] = useState<string | null>(null);
   const positions = useQuery({ queryKey: ["positions"], queryFn: api.positions, refetchInterval: 3000 });
   const liveQuotes = useLive((s) => s.quotes);
@@ -105,7 +107,10 @@ export function Blotter({ onSelect }: { onSelect?: (id: string) => void }) {
                     <td>{amount(o.qty)}</td>
                     <td>{orderPrice(o)}</td>
                     <td>{dateTime(o.created_at)}</td>
-                    <td><button className="button quiet" disabled={cancel.isPending} onClick={() => cancel.mutate(o.id)}>Cancel</button></td>
+                    <td>
+                      <button className="button quiet" onClick={() => setEditing(o)}>Edit</button>{" "}
+                      <button className="button quiet" disabled={cancel.isPending} onClick={() => cancel.mutate(o.id)}>Cancel</button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -152,6 +157,7 @@ export function Blotter({ onSelect }: { onSelect?: (id: string) => void }) {
           ) : <p className="empty">Your executed trades appear here, with fees.</p>
         )}
       </div>
+      {editing && <EditOrder key={editing.id} order={editing} onClose={() => setEditing(null)} />}
     </section>
   );
 }

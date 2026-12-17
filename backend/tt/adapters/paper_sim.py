@@ -153,6 +153,45 @@ class PaperSimulator:
         self._seen.add(req.client_order_id)
         self.open_orders[req.client_order_id] = _Open(req, reserved, triggered, anchor)
 
+    def modify_order(self, req: OrderRequest) -> OrderUpdate:
+        """Change price or quantity of a resting order. A rejection leaves the order as it was.
+
+        Trigger state and the trailing anchor carry over. A limit moved through the market fills
+        at once, like a new one would.
+        """
+        o = self.open_orders.get(req.client_order_id)
+        if o is None:
+            return self._reject(req, "UNKNOWN_ORDER")
+        if req.qty <= 0:
+            return self._reject(req, "INVALID_QTY")
+        if o.triggered and req.stop_price != o.req.stop_price:
+            return self._reject(req, "ORDER_TRIGGERED")
+        touch = self._touch(req.side, self.quotes.get(req.instrument_id))
+        reason = self._invalid(req, touch)
+        if reason is not None and not (o.triggered and reason == "STOP_ALREADY_TRIGGERED"):
+            return self._reject(req, reason)
+        if req.type == "trailing_stop" and o.anchor is not None:
+            # A tighter trail is measured from the best price so far, so it may already be crossed.
+            distance = self._trail(req, o.anchor)
+            level = o.anchor + distance if req.side == "buy" else o.anchor - distance
+            if _stop_crossed(req.side, touch, level):
+                return self._reject(req, "STOP_ALREADY_TRIGGERED")
+
+        # The order's own reservation is released before checking what the new version needs.
+        if req.side == "buy":
+            reserved = req.qty * self.reference_price(req) * (1 + self.fee_rate)
+            if reserved > self.cash - self._reserved_cash() + o.reserved:
+                return self._reject(req, "INSUFFICIENT_FUNDS")
+        else:
+            reserved = req.qty
+            if reserved > self._held(req.instrument_id) - self._reserved_qty(req.instrument_id) + o.reserved:
+                return self._reject(req, "INSUFFICIENT_POSITION")
+
+        o.req = req
+        o.reserved = reserved
+        update = self._try_fill(req.client_order_id)
+        return update or OrderUpdate(req.client_order_id, "accepted", self._now())
+
     def cancel_order(self, client_order_id: str) -> OrderUpdate:
         if self.open_orders.pop(client_order_id, None) is None:
             return OrderUpdate(client_order_id, "rejected", self._now(), reason="UNKNOWN_ORDER")

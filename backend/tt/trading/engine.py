@@ -10,7 +10,7 @@ import asyncio
 import logging
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -39,6 +39,11 @@ log = logging.getLogger(__name__)
 
 VIENNA = ZoneInfo("Europe/Vienna")
 OPEN_STATUSES = ("accepted", "partially_filled")
+PRICE_FIELDS = {
+    "market": (), "limit": ("limit_price",), "stop": ("stop_price",),
+    "stop_limit": ("stop_price", "limit_price"), "take_profit": ("take_profit",),
+    "trailing_stop": ("trail_amount", "trail_pct"),
+}
 FAT_FINGER_PCT = Decimal(10)
 
 REASONS = {
@@ -57,6 +62,7 @@ REASONS = {
     "TRAIL_REQUIRED": "Enter either a trail amount or a trail percentage below 100.",
     "STOP_ALREADY_TRIGGERED": "The market is already past this stop price.",
     "TARGET_ALREADY_REACHED": "The market is already past this target price.",
+    "ORDER_TRIGGERED": "The stop has already triggered, so its stop price can't change anymore.",
     "ORDER_TYPE_NOT_SUPPORTED_YET": "This order type isn't available yet.",
 }
 
@@ -205,7 +211,8 @@ class TradingEngine:
         if price is not None:
             held = sim.positions[req.instrument_id].qty if req.instrument_id in sim.positions else Decimal(0)
             resting = sum((o.req.qty for o in sim.open_orders.values()
-                           if o.req.side == "buy" and o.req.instrument_id == req.instrument_id), Decimal(0))
+                           if o.req.side == "buy" and o.req.instrument_id == req.instrument_id
+                           and o.req.client_order_id != req.client_order_id), Decimal(0))
             if (held + resting + req.qty) * price > summary.equity * limits.max_position_pct / 100:
                 return "RISK_MAX_POSITION"
         return None
@@ -397,6 +404,51 @@ class TradingEngine:
             except Exception:
                 self.sims.pop(account.id, None)
                 raise
+            self._publish(user_id, [order])
+            return order
+
+    async def modify(self, user_id: str, order_id: str, changes: dict[str, Decimal]) -> Order:
+        """Change quantity or prices of an open order. A refused change leaves the order working."""
+        async with self.lock, self.sessionmaker() as s:
+            account, order = await self._owned_order(s, user_id, order_id)
+            if order.status not in OPEN_STATUSES:
+                raise ApiError(409, "ORDER_NOT_OPEN", "Only open orders can be changed")
+            allowed = ("qty", *PRICE_FIELDS[order.type])
+            if unknown := [k for k in changes if k not in allowed]:
+                raise ApiError(422, "FIELD_NOT_ALLOWED",
+                               f"A {order.type.replace('_', ' ')} order has no {unknown[0].replace('_', ' ')}")
+            new: dict[str, Decimal | None] = dict(changes)
+            if "trail_amount" in changes and "trail_pct" not in changes:
+                new["trail_pct"] = None
+            elif "trail_pct" in changes and "trail_amount" not in changes:
+                new["trail_amount"] = None
+            new = {k: v for k, v in new.items() if v != getattr(order, k)}
+            if not new:
+                return order
+
+            sim = await self._sim(s, account)
+            limits = await self._limits(s, user_id)
+            req = replace(self._request(order.client_order_id, order), **new)
+            # bypass: the rate limit counts new orders, and moving a stop must never be held up by it.
+            code = await self._risk_code(s, account, limits, sim, req, bypass=True)
+            if code:
+                raise ApiError(422, code, REASONS[code], {"order_id": order.id})
+            try:
+                update = sim.modify_order(req)
+                if update.status != "rejected":
+                    before = {k: d(getattr(order, k)) for k in new}
+                    for key, value in new.items():
+                        setattr(order, key, value)
+                    await self._apply(s, account.id, sim, order, update)
+                    s.add(AuditLog(user_id=user_id, action="order.modified", details={
+                        "order_id": order.id, "from": before, "to": {k: d(v) for k, v in new.items()}}))
+                    await s.commit()
+            except Exception:
+                self.sims.pop(account.id, None)
+                raise
+            if update.status == "rejected":
+                raise ApiError(422, update.reason, REASONS.get(update.reason, "Change rejected"),
+                               {"order_id": order.id})
             self._publish(user_id, [order])
             return order
 
